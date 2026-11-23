@@ -441,6 +441,96 @@ def verify_result(result: Dict[str, str], timeout: int = 3) -> Optional[Dict[str
     except Exception: return None
 
 
+def normalized_product_text(value: str) -> str:
+    text = (value or "").lower()
+    text = re.sub(r"\bpro[\s-]*ject\b", "project", text)
+    text = re.sub(r"\b(\d+)\s*gb\b", r"\1gb", text)
+    text = re.sub(r"(?<=\d)[.,](?=\d)", "", text)
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def normalized_product_terms(value: str) -> set:
+    stop = {"the", "and", "for", "with", "set", "turntable", "gramofon", "wheelset", "laptop", "notebook", "phone", "smartphone", "buy", "price"}
+    return {term for term in normalized_product_text(value).split() if len(term) > 1 and term not in stop}
+
+
+def matches_product_query(query: str, text: str) -> bool:
+    normalized_query = normalized_product_text(query)
+    normalized_title = normalized_product_text(text)
+    required = normalized_product_terms(query)
+    if not required:
+        return True
+    title_terms = set(normalized_title.split())
+    # Keep a chip tier such as M5 Pro distinct from a base M5 model.
+    for chip, tier in re.findall(r"\b(m\d+)\s+(pro|max|ultra)\b", normalized_query):
+        if not re.search(rf"\b{re.escape(chip)}\s+{re.escape(tier)}\b", normalized_title):
+            return False
+
+    def matches(term: str) -> bool:
+        if term in title_terms:
+            return True
+        if term.isdigit():
+            return any(candidate.startswith(term) and len(candidate) <= len(term) + 1 for candidate in title_terms)
+        return False
+
+    matched = {term for term in required if matches(term)}
+    model_terms = {term for term in required if any(char.isdigit() for char in term)}
+    if model_terms and not model_terms.issubset(matched):
+        return False
+    minimum = max(1, (len(required) + 1) // 2)
+    return len(matched) >= minimum
+
+
+def search_ceneo_candidates(query: str, limit: int = 30) -> List[Dict[str, str]]:
+    """Read Ceneo's public search page and use its product links as candidates.
+
+    Ceneo exposes an ItemList with aggregate prices, but stock and condition are
+    verified separately on each linked product page before an offer is shown.
+    """
+    url = "https://www.ceneo.pl/;szukaj-" + quote_plus(query)
+    try:
+        html_text = get_page_source(url, timeout=10)
+    except Exception:
+        return []
+    unique: Dict[str, Dict[str, Any]] = {}
+    for block in jsonld_blocks(html_text):
+        for item in iter_dicts(block):
+            typ = item.get("@type", "")
+            types = typ if isinstance(typ, list) else [typ]
+            if not any(str(t).lower() == "product" for t in types):
+                continue
+            title = str(item.get("name") or "").strip()
+            if not title or not matches_product_query(query, title):
+                continue
+            item_url = str(item.get("url") or item.get("@id") or "")
+            parsed = urlparse(item_url)
+            if parsed.hostname not in ("ceneo.pl", "www.ceneo.pl"):
+                continue
+            match = re.fullmatch(r"/(\d{6,})/?", parsed.path)
+            if not match:
+                continue
+            canonical = "https://www.ceneo.pl/" + match.group(1)
+            offers = item.get("offers") or {}
+            if isinstance(offers, list):
+                offers = offers[0] if offers else {}
+            price_hint = None
+            if isinstance(offers, dict):
+                try:
+                    price_hint = float(str(offers.get("lowPrice") or offers.get("price") or "").replace(",", "."))
+                except Exception:
+                    pass
+            if canonical not in unique:
+                unique[canonical] = {
+                    "url": canonical,
+                    "title": title[:240],
+                    "snippet": "",
+                    "country": "pl",
+                    "engine": "Ceneo",
+                    "price_hint": price_hint,
+                }
+    return sorted(unique.values(), key=lambda row: row.get("price_hint") or float("inf"))[:limit]
+
+
 def locate_product(con: sqlite3.Connection, label: str, query: str, countries: List[str]) -> int:
     row = con.execute("SELECT id FROM products WHERE query=?", (query,)).fetchone()
     if row:
@@ -463,17 +553,28 @@ def search_product(query: str, countries: List[str], filters: Dict[str, bool]) -
     global SEARCH_STATUS
     codes = ["pl"] + [c for c in countries if c in COUNTRIES and c != "pl"]
     with SEARCH_LOCK:
-        SEARCH_STATUS = {"active": True, "message": "Searching DuckDuckGo and checking product pages…", "updated_at": now_iso()}
+        SEARCH_STATUS = {"active": True, "message": "Searching Ceneo and public web results…", "updated_at": now_iso()}
         try:
+            ceneo_candidates = search_ceneo_candidates(query)
             search_data = search_with_playwright(query, codes, max_seconds=18.0)
-            candidates = search_data["results"]
             challenge = search_data["blocked"]
             engine = "DuckDuckGo"
-            if challenge:
+            external = [row for row in search_data["results"] if matches_product_query(query, row.get("title", "") + " " + row.get("snippet", ""))]
+            if challenge or not external:
                 bing_data = search_with_bing(query, codes, max_seconds=18.0)
-                candidates = bing_data["results"]
                 challenge = bing_data["blocked"]
+                external = [row for row in bing_data["results"] if matches_product_query(query, row.get("title", "") + " " + row.get("snippet", ""))]
                 engine = "Bing"
+            candidates = list(ceneo_candidates)
+            seen = {row["url"] for row in candidates}
+            for row in external:
+                if row.get("url") not in seen:
+                    candidates.append(row)
+                    seen.add(row.get("url"))
+            sources = []
+            if ceneo_candidates: sources.append("Ceneo")
+            if external: sources.append(engine)
+            source_label = " + ".join(sources) or engine
             verified: List[Dict[str, Any]] = []
             unchecked = 0
             verify_deadline = time.monotonic() + 27.0
@@ -496,14 +597,16 @@ def search_product(query: str, countries: List[str], filters: Dict[str, bool]) -
                 product_id = locate_product(con, query, query, codes)
                 for item in verified: save_offer(con, product_id, item)
             verified.sort(key=lambda x: x.get("price_pln") or float("inf"))
-            if challenge:
-                message = f"{engine} requested human verification, so automatic search stopped. Use a direct shop search below."
+            if verified:
+                message = f"{source_label}: found {len(verified)} verified offers; {unchecked} listings could not be verified."
+            elif challenge:
+                message = f"No verified offers were found in the sources checked. {engine} requested human verification; this does not mean the product is unavailable."
             elif not candidates:
-                message = "No readable shopping results were found. Use a direct shop search below."
+                message = "No relevant listings were found in the sources checked. This does not mean the product is unavailable; try a fuller product name or open a source search below."
             else:
-                message = f"{engine}: found {len(verified)} verified offers; {unchecked} listings could not be verified."
-            SEARCH_STATUS = {"active": False, "message": message, "updated_at": now_iso(), "blocked": challenge, "engine": engine}
-            return {"offers": verified, "checked": len(candidates), "unverified": unchecked, "message": message, "blocked": challenge, "engine": engine, "fallback": source_links(query, codes)}
+                message = f"No listings from {source_label} passed the price, stock, condition, and delivery checks. This does not mean the product is unavailable."
+            SEARCH_STATUS = {"active": False, "message": message, "updated_at": now_iso(), "blocked": challenge, "engine": source_label}
+            return {"offers": verified, "checked": len(candidates), "unverified": unchecked, "message": message, "blocked": challenge, "engine": source_label, "fallback": source_links(query, codes)}
         except Exception as exc:
             SEARCH_STATUS = {"active": False, "message": "Search could not complete. Open a source search below.", "updated_at": now_iso()}
             return {"offers": [], "checked": 0, "unverified": 0, "message": str(exc), "fallback": source_links(query, codes)}
