@@ -1,6 +1,6 @@
 # Goodfind
 
-Goodfind is a small local shopping search and price watcher for macOS. It searches Ceneo product listings directly, then uses public DuckDuckGo results and falls back to public Bing results if DuckDuckGo requests human verification. Search results are matched against the product name before product pages are checked. It checks public product pages for structured price and stock details, and stores verified offers and price observations in a local SQLite database.
+Goodfind is a small local shopping search and price watcher for macOS. It searches Ceneo product listings directly, then uses DuckDuckGo's lightweight HTML results and falls back to public Bing results if DuckDuckGo requests human verification. Search results are matched against the product name before product pages are checked. It checks public product pages for structured price and stock details, and stores verified offers and price observations in a local SQLite database.
 
 ## Start the app
 
@@ -34,4 +34,4 @@ This no-fee search method uses public search and product pages without API keys 
 
 ## Local data
 
-The watchlist and price history are stored in `data/goodfind.sqlite3` on this Mac. Search page content is not retained. The browser automation uses the installed Google Chrome executable without your personal Chrome profile or saved logins.
+The watchlist and price history are stored in `data/goodfind.sqlite3` on this Mac. Search page content is not retained. Goodfind uses Python's standard library only. It does not launch or automate Chrome and does not need Node.js or macOS App Management permission.
