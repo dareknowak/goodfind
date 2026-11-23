@@ -167,31 +167,35 @@ def unwrap_url(url: str) -> str:
 
 
 def search_with_bing(query: str, country_codes: List[str], max_seconds: float = 18.0) -> Dict[str, Any]:
-    """No-key fallback using Bing's personal-use RSS view, then public HTML."""
+    """Search Bing RSS using several concise, unquoted product-name variants."""
     deadline = time.monotonic() + max_seconds
     unique: Dict[str, Dict[str, str]] = {}
-    blocked = False
-    # Bing RSS stays readable when its dynamic shopping page only renders chrome.
-    # It is used locally as a lightweight results view; product pages are still
-    # fetched and checked before any offer is shown or saved.
+    variants = product_search_variants(query)
     for code in country_codes:
-        if time.monotonic() >= deadline: break
-        cc = {"pl": "PL", "de": "DE", "cz": "CZ", "sk": "SK", "lt": "LT"}.get(code, "PL")
-        params = urlencode({"format": "rss", "q": query, "cc": cc, "setlang": code})
-        try:
-            req = Request("https://www.bing.com/search?" + params, headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml,application/xml,text/xml"})
-            with urlopen(req, timeout=max(2, min(6, int(deadline - time.monotonic())))) as response:
-                root = ET.fromstring(response.read(500_000))
-            for entry in root.findall(".//item"):
-                title = unescape(entry.findtext("title", "")).strip()
-                link = unwrap_url(entry.findtext("link", "").strip())
-                snippet = re.sub(r"\s+", " ", unescape(entry.findtext("description", ""))).strip()
-                if link and title and link not in unique:
-                    unique[link] = {"url": link, "title": title[:240], "snippet": snippet[:1000], "country": code, "engine": "Bing"}
-            if len(unique) >= 24: break
-        except Exception:
-            continue
-    return {"results": list(unique.values())[:24], "blocked": blocked}
+        for variant in variants:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                break
+            cc = {"pl": "PL", "de": "DE", "cz": "CZ", "sk": "SK", "lt": "LT"}.get(code, "PL")
+            params = urlencode({"format": "rss", "q": variant, "cc": cc, "setlang": code})
+            try:
+                req = Request("https://www.bing.com/search?" + params, headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml,application/xml,text/xml"})
+                with urlopen(req, timeout=max(2, min(6, int(remaining)))) as response:
+                    root = ET.fromstring(response.read(500_000))
+                for entry in root.findall(".//item"):
+                    title = unescape(entry.findtext("title", "")).strip()
+                    link = unwrap_url(entry.findtext("link", "").strip())
+                    snippet = re.sub(r"\s+", " ", unescape(entry.findtext("description", ""))).strip()
+                    if link and title and link not in unique:
+                        unique[link] = {"url": link, "title": title[:240], "snippet": snippet[:1000], "country": code, "engine": "Bing"}
+                if len(unique) >= 24:
+                    break
+            except Exception:
+                continue
+        if len(unique) >= 24 or time.monotonic() >= deadline:
+            break
+    return {"results": list(unique.values())[:24], "blocked": False}
+
 
 def is_human_challenge(value: str) -> bool:
     text = (value or "").lower()
@@ -199,34 +203,40 @@ def is_human_challenge(value: str) -> bool:
 
 
 def search_with_duckduckgo(query: str, country_codes: List[str], limit: int = 50, max_seconds: float = 18.0) -> Dict[str, Any]:
-    """Search DuckDuckGo's lightweight HTML results using Python's standard library."""
+    """Search DuckDuckGo's lightweight HTML results using unquoted query variants."""
     results: List[Dict[str, str]] = []
     unique = set()
     blocked = False
     deadline = time.monotonic() + max_seconds
+    variants = product_search_variants(query)
     for code in country_codes:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.5: break
-        cfg = COUNTRIES[code]
-        parser = DDGParser()
-        try:
-            req = Request(ddg_url(f'"{query}" {cfg["suffix"]}', cfg["region"]), headers={"User-Agent": USER_AGENT})
-            with urlopen(req, timeout=max(1, min(3, int(remaining)))) as response:
-                markup = response.read(MAX_HTML).decode("utf-8", "ignore")
-                if is_human_challenge(re.sub(r"<[^>]+>", " ", unescape(markup))):
-                    blocked = True
+        for variant in variants:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                break
+            cfg = COUNTRIES[code]
+            parser = DDGParser()
+            try:
+                req = Request(ddg_url(f'{variant} {cfg["suffix"]}', cfg["region"]), headers={"User-Agent": USER_AGENT})
+                with urlopen(req, timeout=max(1, min(3, int(remaining)))) as response:
+                    markup = response.read(MAX_HTML).decode("utf-8", "ignore")
+                    if is_human_challenge(re.sub(r"<[^>]+>", " ", unescape(markup))):
+                        blocked = True
+                        break
+                    parser.feed(markup)
+                for row in parser.results:
+                    link = unwrap_url(row["url"])
+                    if link and link not in unique:
+                        unique.add(link)
+                        row["url"] = link
+                        row["country"] = code
+                        results.append(row)
+                if len(results) >= limit:
                     break
-                parser.feed(markup)
-            for row in parser.results:
-                link = unwrap_url(row["url"])
-                if link and link not in unique:
-                    unique.add(link)
-                    row["url"] = link
-                    row["country"] = code
-                    results.append(row)
-            if len(results) >= limit: break
-        except Exception:
-            continue
+            except Exception:
+                continue
+        if blocked or len(results) >= limit or time.monotonic() >= deadline:
+            break
     return {"results": results[:limit], "blocked": blocked}
 
 
@@ -357,8 +367,21 @@ def verify_result(result: Dict[str, str], timeout: int = 3) -> Optional[Dict[str
     except Exception: return None
 
 
+PRODUCT_SEARCH_STOPWORDS = {
+    "the", "and", "for", "with", "of", "buy", "price", "new",
+    "set", "sets", "wheel", "wheels", "wheelset", "wheelsets",
+    "kolo", "kola", "kol", "komplet", "komplety",
+    "turntable", "gramofon", "gramofony",
+    "laptop", "notebook", "phone", "smartphone", "telefon", "telefony",
+}
+WHEEL_TERMS = {"wheel", "wheels", "wheelset", "wheelsets", "kolo", "kola", "kol", "komplet", "komplety"}
+TURNTABLE_TERMS = {"turntable", "gramofon", "gramofony"}
+LAPTOP_TERMS = {"laptop", "notebook"}
+PHONE_TERMS = {"phone", "smartphone", "telefon", "telefony"}
+
+
 def normalized_product_text(value: str) -> str:
-    text = (value or "").lower()
+    text = (value or "").lower().translate(str.maketrans("ąćęłńóśźż", "acelnoszz"))
     text = re.sub(r"\bpro[\s-]*ject\b", "project", text)
     text = re.sub(r"\b(\d+)\s*gb\b", r"\1gb", text)
     text = re.sub(r"(?<=\d)[.,](?=\d)", "", text)
@@ -366,8 +389,41 @@ def normalized_product_text(value: str) -> str:
 
 
 def normalized_product_terms(value: str) -> set:
-    stop = {"the", "and", "for", "with", "set", "turntable", "gramofon", "wheelset", "laptop", "notebook", "phone", "smartphone", "buy", "price"}
-    return {term for term in normalized_product_text(value).split() if len(term) > 1 and term not in stop}
+    return {term for term in normalized_product_text(value).split() if len(term) > 1 and term not in PRODUCT_SEARCH_STOPWORDS}
+
+
+def product_search_variants(query: str) -> List[str]:
+    """Keep the typed query, then try a concise model query and category synonyms."""
+    original = re.sub(r"\s+", " ", (query or "").strip())
+    variants: List[str] = []
+    seen = set()
+
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", (value or "").strip())
+        key = normalized_product_text(value)
+        if value and key and key not in seen:
+            seen.add(key)
+            variants.append(value)
+
+    add(original)
+    raw_terms = original.split()
+    normalized_terms = [normalized_product_text(term) for term in raw_terms]
+    core = " ".join(term for term, normalized in zip(raw_terms, normalized_terms)
+                    if normalized and normalized not in PRODUCT_SEARCH_STOPWORDS)
+    add(core)
+    tokens = set(normalized_product_text(original).split())
+    synonym_groups = (
+        (WHEEL_TERMS, "wheelset", "komplet kół"),
+        (TURNTABLE_TERMS, "turntable", "gramofon"),
+        (LAPTOP_TERMS, "laptop", "notebook"),
+        (PHONE_TERMS, "smartphone", "telefon"),
+    )
+    for group, first, second in synonym_groups:
+        if tokens & group:
+            add(f"{core} {first}")
+            add(f"{core} {second}")
+            break
+    return variants[:4]
 
 
 def matches_product_query(query: str, text: str) -> bool:
@@ -398,52 +454,53 @@ def matches_product_query(query: str, text: str) -> bool:
 
 
 def search_ceneo_candidates(query: str, limit: int = 30) -> List[Dict[str, str]]:
-    """Read Ceneo's public search page and use its product links as candidates.
-
-    Ceneo exposes an ItemList with aggregate prices, but stock and condition are
-    verified separately on each linked product page before an offer is shown.
-    """
-    url = "https://www.ceneo.pl/;szukaj-" + quote_plus(query)
-    try:
-        html_text = get_page_source(url, timeout=10)
-    except Exception:
-        return []
+    """Discover Ceneo products from the typed query and concise wording variants."""
+    deadline = time.monotonic() + 18.0
     unique: Dict[str, Dict[str, Any]] = {}
-    for block in jsonld_blocks(html_text):
-        for item in iter_dicts(block):
-            typ = item.get("@type", "")
-            types = typ if isinstance(typ, list) else [typ]
-            if not any(str(t).lower() == "product" for t in types):
-                continue
-            title = str(item.get("name") or "").strip()
-            if not title or not matches_product_query(query, title):
-                continue
-            item_url = str(item.get("url") or item.get("@id") or "")
-            parsed = urlparse(item_url)
-            if parsed.hostname not in ("ceneo.pl", "www.ceneo.pl"):
-                continue
-            match = re.fullmatch(r"/(\d{6,})/?", parsed.path)
-            if not match:
-                continue
-            canonical = "https://www.ceneo.pl/" + match.group(1)
-            offers = item.get("offers") or {}
-            if isinstance(offers, list):
-                offers = offers[0] if offers else {}
-            price_hint = None
-            if isinstance(offers, dict):
-                try:
-                    price_hint = float(str(offers.get("lowPrice") or offers.get("price") or "").replace(",", "."))
-                except Exception:
-                    pass
-            if canonical not in unique:
-                unique[canonical] = {
-                    "url": canonical,
-                    "title": title[:240],
-                    "snippet": "",
-                    "country": "pl",
-                    "engine": "Ceneo",
-                    "price_hint": price_hint,
-                }
+    for variant in product_search_variants(query)[:4]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            break
+        url = "https://www.ceneo.pl/;szukaj-" + quote_plus(variant)
+        try:
+            html_text = get_page_source(url, timeout=max(2, min(6, int(remaining))))
+        except Exception:
+            continue
+        for block in jsonld_blocks(html_text):
+            for item in iter_dicts(block):
+                typ = item.get("@type", "")
+                types = typ if isinstance(typ, list) else [typ]
+                if not any(str(t).lower() == "product" for t in types):
+                    continue
+                title = str(item.get("name") or "").strip()
+                if not title or not matches_product_query(query, title):
+                    continue
+                item_url = str(item.get("url") or item.get("@id") or "")
+                parsed = urlparse(item_url)
+                if parsed.hostname not in ("ceneo.pl", "www.ceneo.pl"):
+                    continue
+                match = re.fullmatch(r"/(\d{6,})/?", parsed.path)
+                if not match:
+                    continue
+                canonical = "https://www.ceneo.pl/" + match.group(1)
+                offers = item.get("offers") or {}
+                if isinstance(offers, list):
+                    offers = offers[0] if offers else {}
+                price_hint = None
+                if isinstance(offers, dict):
+                    try:
+                        price_hint = float(str(offers.get("lowPrice") or offers.get("price") or "").replace(",", "."))
+                    except Exception:
+                        pass
+                if canonical not in unique:
+                    unique[canonical] = {
+                        "url": canonical,
+                        "title": title[:240],
+                        "snippet": "",
+                        "country": "pl",
+                        "engine": "Ceneo",
+                        "price_hint": price_hint,
+                    }
     return sorted(unique.values(), key=lambda row: row.get("price_hint") or float("inf"))[:limit]
 
 
