@@ -1,6 +1,6 @@
 # Goodfind
 
-Goodfind is a small local shopping search and price watcher for macOS. It searches public DuckDuckGo result pages first and falls back to public Bing result pages if DuckDuckGo requests human verification. It checks public product pages for structured price and stock details, and stores verified offers and price observations in a local SQLite database.
+Goodfind is a small local shopping search and price watcher for macOS. It searches Ceneo product listings directly, then uses public DuckDuckGo results and falls back to public Bing results if DuckDuckGo requests human verification. Search results are matched against the product name before product pages are checked. It checks public product pages for structured price and stock details, and stores verified offers and price observations in a local SQLite database.
 
 ## Start the app
 
