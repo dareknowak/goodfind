@@ -23,7 +23,6 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 DB_PATH = DATA / "goodfind.sqlite3"
-CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 NOTIFIER_APP = ROOT / "notifications" / "GoodfindNotify.app"
 HOST, PORT = "127.0.0.1", 8765
 MAX_HTML = 4_000_000
@@ -192,113 +191,42 @@ def search_with_bing(query: str, country_codes: List[str], max_seconds: float = 
             if len(unique) >= 24: break
         except Exception:
             continue
-    if unique:
-        return {"results": list(unique.values())[:24], "blocked": False}
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, executable_path=str(CHROME) if CHROME.exists() else None)
-            page = browser.new_page(user_agent=USER_AGENT, viewport={"width": 1365, "height": 900})
-            for code in country_codes:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.5: break
-                cc = {"pl": "PL", "de": "DE", "cz": "CZ", "sk": "SK", "lt": "LT"}.get(code, "PL")
-                suffix = COUNTRIES[code]["suffix"]
-                url = "https://www.bing.com/search?q=" + quote_plus(f'"{query}" {suffix}') + "&cc=" + cc + "&setlang=" + code
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=max(1200, min(5000, int(remaining * 1000))))
-                    body = page.locator("body").inner_text(timeout=1200)
-                    if is_human_challenge(body):
-                        blocked = True
-                        break
-                    rows = page.locator("a").evaluate_all("""els => els.map(a => {
-                      let n=a, card='';
-                      for(let i=0;i<5 && n;i++,n=n.parentElement){
-                        const t=(n.innerText||'').trim();
-                        if(/(?:Current Price|\d[\d., ]{2,}\s?(?:zł|PLN|€|EUR|CZK|Kč))/i.test(t) && t.length<1600){card=t;break;}
-                      }
-                      return {url:a.href,title:(a.innerText||a.getAttribute('aria-label')||a.getAttribute('title')||'').trim(),snippet:card||a.parentElement?.innerText||''};
-                    })""")
-                    for row in rows:
-                        link = unwrap_url(row.get("url", ""))
-                        details = (row.get("title", "") + " " + row.get("snippet", "")).strip()
-                        if not link or not details or not re.search(r"(?:Current Price|\d[\d., ]{2,}\s?(?:zł|PLN|€|EUR|CZK|Kč))", details, re.I): continue
-                        if link not in unique:
-                            unique[link] = {"url": link, "title": row.get("title", "").strip()[:240], "snippet": details[:1000], "country": code, "engine": "Bing"}
-                except Exception:
-                    continue
-                if len(unique) >= 24: break
-            browser.close()
-    except Exception:
-        return {"results": [], "blocked": blocked}
     return {"results": list(unique.values())[:24], "blocked": blocked}
-
 
 def is_human_challenge(value: str) -> bool:
     text = (value or "").lower()
     return any(term in text for term in ("complete this challenge", "select all squares", "verify you are human", "captcha", "unfortunately, bots use duckduckgo"))
 
 
-def search_with_playwright(query: str, country_codes: List[str], limit: int = 50, max_seconds: float = 18.0) -> Dict[str, Any]:
-    """Search DuckDuckGo in local Chrome; use stdlib fetch only if needed."""
+def search_with_duckduckgo(query: str, country_codes: List[str], limit: int = 50, max_seconds: float = 18.0) -> Dict[str, Any]:
+    """Search DuckDuckGo's lightweight HTML results using Python's standard library."""
     results: List[Dict[str, str]] = []
     unique = set()
     blocked = False
     deadline = time.monotonic() + max_seconds
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            if CHROME.exists():
-                browser = p.chromium.launch(headless=True, executable_path=str(CHROME))
-            else:
-                browser = p.chromium.launch(headless=True)
-            page = browser.new_page(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
-            for code in country_codes:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.5: break
-                cfg = COUNTRIES[code]
-                q = f'"{query}" {cfg["suffix"]}'
-                try:
-                    page.goto(ddg_url(q, cfg["region"]), wait_until="domcontentloaded", timeout=max(1000, min(4500, int(remaining * 1000))))
-                    body_text = page.locator("body").inner_text(timeout=1000)
-                    if is_human_challenge(body_text):
-                        blocked = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    page.locator("a.result__a").first.wait_for(timeout=max(500, min(1200, int(remaining * 1000))))
-                    rows = page.locator("a.result__a").evaluate_all("els => els.map(a => ({url:a.href,title:a.innerText||'',snippet:a.parentElement?.parentElement?.innerText||''}))")
-                except Exception:
-                    rows = []
-                for row in rows:
-                    link = unwrap_url(row.get("url", ""))
-                    if link and link not in unique:
-                        unique.add(link); results.append({"url": link, "title": unescape(row.get("title", "")).strip(), "snippet": unescape(row.get("snippet", "")).strip(), "country": code})
-                if len(results) >= limit:
+    for code in country_codes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5: break
+        cfg = COUNTRIES[code]
+        parser = DDGParser()
+        try:
+            req = Request(ddg_url(f'"{query}" {cfg["suffix"]}', cfg["region"]), headers={"User-Agent": USER_AGENT})
+            with urlopen(req, timeout=max(1, min(3, int(remaining)))) as response:
+                markup = response.read(MAX_HTML).decode("utf-8", "ignore")
+                if is_human_challenge(re.sub(r"<[^>]+>", " ", unescape(markup))):
+                    blocked = True
                     break
-            browser.close()
-    except Exception:
-        pass
-    if not results and not blocked:
-        # A small direct HTML request is a light fallback if Chrome cannot start.
-        for code in country_codes:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5: break
-            cfg = COUNTRIES[code]
-            parser = DDGParser()
-            try:
-                req = Request(ddg_url(f'"{query}" {cfg["suffix"]}', cfg["region"]), headers={"User-Agent": USER_AGENT})
-                with urlopen(req, timeout=max(1, min(3, int(remaining)))) as response:
-                    markup = response.read(MAX_HTML).decode("utf-8", "ignore")
-                    if is_human_challenge(re.sub(r"<[^>]+>", " ", unescape(markup))):
-                        blocked = True
-                        break
-                    parser.feed(markup)
-                for row in parser.results:
-                    link = unwrap_url(row["url"])
-                    if link and link not in unique:
-                        unique.add(link); row["url"]=link; row["country"]=code; results.append(row)
-            except Exception:
-                continue
+                parser.feed(markup)
+            for row in parser.results:
+                link = unwrap_url(row["url"])
+                if link and link not in unique:
+                    unique.add(link)
+                    row["url"] = link
+                    row["country"] = code
+                    results.append(row)
+            if len(results) >= limit: break
+        except Exception:
+            continue
     return {"results": results[:limit], "blocked": blocked}
 
 
@@ -330,18 +258,6 @@ def as_pln(amount: Optional[float], currency: Optional[str]) -> Optional[float]:
         return round(float(amount) * rates["PLN"] / rates[currency], 2)
     except Exception:
         return None
-
-
-def get_page_source_browser(url: str) -> str:
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, executable_path=str(CHROME) if CHROME.exists() else None)
-        page = browser.new_page(user_agent=USER_AGENT)
-        page.goto(url, wait_until="domcontentloaded", timeout=18000)
-        page.wait_for_timeout(700)
-        html = page.content()
-        browser.close()
-        return html[:MAX_HTML]
 
 
 def jsonld_blocks(html_text: str) -> List[Any]:
@@ -556,7 +472,7 @@ def search_product(query: str, countries: List[str], filters: Dict[str, bool]) -
         SEARCH_STATUS = {"active": True, "message": "Searching Ceneo and public web results…", "updated_at": now_iso()}
         try:
             ceneo_candidates = search_ceneo_candidates(query)
-            search_data = search_with_playwright(query, codes, max_seconds=18.0)
+            search_data = search_with_duckduckgo(query, codes, max_seconds=18.0)
             challenge = search_data["blocked"]
             engine = "DuckDuckGo"
             external = [row for row in search_data["results"] if matches_product_query(query, row.get("title", "") + " " + row.get("snippet", ""))]
