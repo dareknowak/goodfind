@@ -1,1 +1,1 @@
-playwright==1.60.0
+# Goodfind uses only Python's standard library; no third-party packages are required.
