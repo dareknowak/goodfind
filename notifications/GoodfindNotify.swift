@@ -16,8 +16,15 @@ final class GoodfindNotify: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = Array(CommandLine.arguments.dropFirst())
-        if args.count > 0 { titleText = String(args[0].prefix(100)) }
-        if args.count > 1 { messageText = String(args[1].prefix(180)) }
+        guard args.count >= 2 else {
+            if let appURL = URL(string: "http://127.0.0.1:8765") {
+                NSWorkspace.shared.open(appURL)
+            }
+            finish()
+            return
+        }
+        titleText = String(args[0].prefix(100))
+        messageText = String(args[1].prefix(180))
 
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in

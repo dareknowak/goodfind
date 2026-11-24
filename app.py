@@ -662,7 +662,7 @@ def hourly_check() -> None:
                 avg = hist["average_30d"]
                 previous = offer["price"]
                 if avg is not None and fresh.get("price_pln") is not None and fresh["price_pln"] < avg and (previous is None or fresh["price"] < float(previous)):
-                    notify_mac("Goodfind: price below its 30-day average", f'{offer["product_label"]}: {fresh["price_pln"]:.2f} PLN at {fresh.get("source", "store")}')
+                    notify_mac("Goodfind: price below 30-day average · click to view", f'Click to open Goodfind. {offer["product_label"]}: {fresh["price_pln"]:.2f} PLN at {fresh.get("source", "store")}; 30-day average {avg:.2f} PLN.')
                     con.execute("UPDATE offers SET last_notified_price=? WHERE id=?", (fresh["price"], offer["id"]))
         LAST_CHECK = time.time()
     finally:
